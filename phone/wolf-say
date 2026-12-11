@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""
+Wolf Howl — Neural & Local TTS Speaker (phone/wolf-say)
+Uses Azure Neural TTS when AZURE_SPEECH_KEY is set, otherwise falls back
+automatically to Android's native termux-tts-speak (or espeak-ng on Linux).
+
+Usage:
+  wolf-say "Text to speak"
+  echo "Text to speak" | wolf-say
+"""
+import html
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+
+def load_env_file() -> None:
+    for candidate in (
+        Path.home() / ".config" / "wolf-howl" / ".env",
+        Path(__file__).resolve().parent.parent / ".env",
+    ):
+        if not candidate.is_file():
+            continue
+        for line in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+def speak_azure(text: str, key: str) -> None:
+    region = os.getenv("AZURE_SPEECH_REGION", "eastus")
+    voice = os.getenv("AZURE_SPEECH_VOICE", "en-US-AndrewNeural")
+    rate = os.getenv("AZURE_SPEECH_RATE", "+8%")
+    is_termux = bool(shutil.which("termux-media-player"))
+
+    fmt = "audio-24khz-96kbitrate-mono-mp3" if is_termux else "riff-24khz-16bit-mono-pcm"
+    ext = ".mp3" if is_termux else ".wav"
+    out_path = os.path.join(tempfile.gettempdir(), f"wolf_howl_tts{ext}")
+
+    url = f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1"
+    ssml = (
+        f'<speak version="1.0" xml:lang="en-US">'
+        f'<voice xml:lang="en-US" name="{voice}">'
+        f'<prosody rate="{rate}">{html.escape(text)}</prosody>'
+        f"</voice></speak>"
+    )
+    req = urllib.request.Request(
+        url,
+        data=ssml.encode("utf-8"),
+        headers={
+            "Ocp-Apim-Subscription-Key": key,
+            "Content-Type": "application/ssml+xml",
+            "X-Microsoft-OutputFormat": fmt,
+            "User-Agent": "WolfHowlTTS",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        audio = resp.read()
+    with open(out_path, "wb") as f:
+        f.write(audio)
+    os.chmod(out_path, 0o644)
+
+    if is_termux:
+        player = shutil.which("termux-media-player")
+        subprocess.run([player, "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([player, "play", out_path], check=False)
+        return
+
+    player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
+    if player:
+        subprocess.run([player, out_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def speak_local(text: str) -> None:
+    if shutil.which("termux-tts-speak"):
+        subprocess.run(["termux-tts-speak", text], check=False)
+    elif shutil.which("espeak-ng"):
+        subprocess.run(["espeak-ng", text], check=False)
+    elif shutil.which("say"):
+        subprocess.run(["say", text], check=False)
+    else:
+        print(text)
+
+
+def main() -> int:
+    load_env_file()
+    msg = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
+    clean = msg.strip()
+    if not clean:
+        return 0
+    key = os.getenv("AZURE_SPEECH_KEY", "").strip()
+    if key:
+        speak_azure(clean, key)
+    else:
+        speak_local(clean)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Wolf Howl Voice Bridge
+Exec=systemctl --user start wolf-talk.service
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

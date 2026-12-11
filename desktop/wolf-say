@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Wolf Howl — Desktop/Server TTS Client (desktop/wolf-say)
+# Sends text to your phone's wolf-say-server (:8788).
+# Configure WOLF_SAY_URL (and optional WOLF_SAY_PROXY) in ~/.config/wolf-howl/.env
+set -euo pipefail
+
+ENV_FILE="$HOME/.config/wolf-howl/.env"
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+
+MUTE_FILE="$HOME/.wolf-say-mute"
+case "${1:-}" in
+  --mute)   touch "$MUTE_FILE"; echo "wolf-say muted"; exit 0 ;;
+  --unmute) rm -f "$MUTE_FILE"; echo "wolf-say unmuted"; exit 0 ;;
+  --status) [ -f "$MUTE_FILE" ] && echo "muted" || echo "active"; exit 0 ;;
+esac
+
+if [ "$#" -gt 0 ]; then
+  TEXT="$*"
+else
+  TEXT="$(cat)"
+fi
+[ -z "${TEXT// }" ] && exit 0
+
+URL="${WOLF_SAY_URL:-http://127.0.0.1:8788/say}"
+PROXY="${WOLF_SAY_PROXY:-}"
+
+if [ -n "$PROXY" ]; then
+  if curl -sS --max-time 8 --proxy "$PROXY" -X POST "$URL" \
+    -H "Content-Type: text/plain; charset=utf-8" \
+    --data-binary "$TEXT" >/dev/null 2>&1; then
+    exit 0
+  fi
+fi
+
+curl -sS --max-time 8 -X POST "$URL" \
+  -H "Content-Type: text/plain; charset=utf-8" \
+  --data-binary "$TEXT" >/dev/null 2>&1

@@ -1,0 +1,19 @@
+{
+  "routes": [
+    {
+      "port": 8787,
+      "target": "http://100.64.0.87:8787",
+      "label": "workstation"
+    },
+    {
+      "port": 9898,
+      "target": "http://100.64.0.98:9898",
+      "label": "laptop-1"
+    },
+    {
+      "port": 9999,
+      "target": "http://100.64.0.99:9999",
+      "label": "laptop-2"
+    }
+  ]
+}

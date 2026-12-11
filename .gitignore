@@ -1,0 +1,19 @@
+# dependencies / runtime
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+
+# secrets & local config (never commit!)
+.env
+.env.*
+!.env.example
+config/wolf-howl.json
+*.key
+*.pem
+
+# audio / runtime state
+*.mp3
+*.wav
+*.pid
+*.log

@@ -1,0 +1,13 @@
+[Unit]
+Description=Wolf Howl — AI Readback Watcher (wolf-say-watcher)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/wolf-howl/.env
+ExecStart=%h/.local/bin/wolf-say-daemon.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

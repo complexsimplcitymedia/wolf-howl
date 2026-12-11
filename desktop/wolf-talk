@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""
+Wolf Howl — Desktop Voice Bridge (desktop/wolf-talk)
+Serves the mobile Wolf Talk web pad and injects dictated text directly into
+the focused X11 window (and Wayland/X11 clipboards) on Linux desktops.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST = os.environ.get("WOLF_TALK_HOST", "0.0.0.0")
+PORT = int(os.environ.get("WOLF_TALK_PORT", "8787"))
+NODE_LABEL = os.environ.get("WOLF_TALK_LABEL", socket.gethostname())
+RAW_ALLOWED = os.environ.get("WOLF_TALK_ALLOWED_IPS", "127.0.0.1,::1")
+ALLOWED_IPS = {ip.strip() for ip in RAW_ALLOWED.split(",") if ip.strip()}
+ALLOW_ALL = "*" in ALLOWED_IPS
+
+CHAR_KEYSYMS = {
+    " ": "space", "\n": "Return", "\t": "Tab",
+    "!": "exclam", "\"": "quotedbl", "#": "numbersign", "$": "dollar",
+    "%": "percent", "&": "ampersand", "'": "apostrophe", "(": "parenleft",
+    ")": "parenright", "*": "asterisk", "+": "plus", ",": "comma",
+    "-": "minus", ".": "period", "/": "slash", ":": "colon",
+    ";": "semicolon", "<": "less", "=": "equal", ">": "greater",
+    "?": "question", "@": "at", "[": "bracketleft", "\\": "backslash",
+    "]": "bracketright", "^": "asciicircum", "_": "underscore", "`": "grave",
+    "{": "braceleft", "|": "bar", "}": "braceright", "~": "asciitilde",
+}
+
+SPECIAL_KEYS = {
+    "enter": ("Return", None),
+    "backspace": ("BackSpace", None),
+    "tab": ("Tab", None),
+    "escape": ("Escape", None),
+    "up": ("Up", None),
+    "down": ("Down", None),
+    "ctrl_c": ("c", "Control_L"),
+    "ctrl_u": ("u", "Control_L"),
+}
+
+TYPE_LOCK = threading.Lock()
+
+
+def normalize_text(text: str) -> str:
+    for src, dst in {
+        "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+        "\u2013": "-", "\u2014": "--", "\u2026": "...", "\u00a0": " ",
+    }.items():
+        text = text.replace(src, dst)
+    return text
+
+
+def copy_clipboards(text: str) -> None:
+    env = os.environ.copy()
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    env.setdefault("DISPLAY", ":0")
+    if shutil.which("wl-copy"):
+        try:
+            subprocess.Popen(["wl-copy", "--", text], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    if shutil.which("xclip"):
+        try:
+            p = subprocess.Popen(
+                ["xclip", "-selection", "clipboard"],
+                stdin=subprocess.PIPE,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            p.communicate(text.encode("utf-8"), timeout=1)
+        except Exception:
+            pass
+
+
+def find_display():
+    try:
+        from Xlib import display
+    except ImportError:
+        return None
+    for cand in (os.environ.get("DISPLAY"), ":0", ":1"):
+        if not cand:
+            continue
+        try:
+            return display.Display(cand)
+        except Exception:
+            continue
+    return None
+
+
+def type_text(text: str, press_enter: bool = False) -> str:
+    text = normalize_text(text)
+    copy_clipboards(text)
+    with TYPE_LOCK:
+        d = find_display()
+        if d is not None:
+            try:
+                from Xlib import X, XK
+                from Xlib.ext import xtest
+                shift_kc = d.keysym_to_keycode(XK.string_to_keysym("Shift_L"))
+                for ch in text:
+                    ks_name = CHAR_KEYSYMS.get(ch, ch)
+                    ks = XK.string_to_keysym(ks_name) or ord(ch)
+                    codes = list(d.keysym_to_keycodes(ks))
+                    if not codes:
+                        continue
+                    chosen = next((c for c in codes if c[1] == 0), codes[0])
+                    kc, col = chosen
+                    need_shift = (col % 2 == 1)
+                    if need_shift and shift_kc:
+                        xtest.fake_input(d, X.KeyPress, shift_kc)
+                    xtest.fake_input(d, X.KeyPress, kc)
+                    xtest.fake_input(d, X.KeyRelease, kc)
+                    if need_shift and shift_kc:
+                        xtest.fake_input(d, X.KeyRelease, shift_kc)
+                    d.sync()
+                    time.sleep(0.003)
+                if press_enter:
+                    ret_kc = d.keysym_to_keycode(XK.string_to_keysym("Return"))
+                    if ret_kc:
+                        xtest.fake_input(d, X.KeyPress, ret_kc)
+                        xtest.fake_input(d, X.KeyRelease, ret_kc)
+                        d.sync()
+                return "x11+clipboard"
+            finally:
+                d.close()
+    return "clipboard"
+
+
+def send_special(name: str) -> None:
+    if name not in SPECIAL_KEYS:
+        raise ValueError(f"Unknown key: {name}")
+    key_name, mod_name = SPECIAL_KEYS[name]
+    with TYPE_LOCK:
+        d = find_display()
+        if d is None:
+            return
+        try:
+            from Xlib import X, XK
+            from Xlib.ext import xtest
+            mod_kc = d.keysym_to_keycode(XK.string_to_keysym(mod_name)) if mod_name else 0
+            kc = d.keysym_to_keycode(XK.string_to_keysym(key_name))
+            if not kc:
+                return
+            if mod_kc:
+                xtest.fake_input(d, X.KeyPress, mod_kc)
+            xtest.fake_input(d, X.KeyPress, kc)
+            xtest.fake_input(d, X.KeyRelease, kc)
+            if mod_kc:
+                xtest.fake_input(d, X.KeyRelease, mod_kc)
+            d.sync()
+        finally:
+            d.close()
+
+
+HTML_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>WOLF TALK -> __LABEL__</title>
+<style>
+  :root { --bg:#070707; --panel:#111; --line:#262626; --text:#f4f4f2; --muted:#8a8a86; --red:#ff3b30; --green:#3ddc97; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; padding:0; height:100%; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace; }
+  .wrap { display:flex; flex-direction:column; height:100%; padding:12px; gap:10px; }
+  .top { display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line); padding-bottom:8px; font-size:13px; letter-spacing:.08em; }
+  .badge { color:var(--green); font-weight:700; }
+  .badge.err { color:var(--red); }
+  textarea { flex:1; width:100%; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:14px; font-size:20px; line-height:1.4; resize:none; outline:none; }
+  textarea:focus { border-color:var(--red); }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .row4 { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; }
+  button { border:1px solid var(--line); background:var(--panel); color:var(--text); padding:14px 10px; font-size:15px; font-weight:700; border-radius:6px; touch-action:manipulation; }
+  button:active { opacity:.7; transform:scale(.98); }
+  .primary { background:var(--red); border-color:var(--red); color:#fff; }
+  .send { background:#1d1d1d; border-color:#444; }
+  .toggle { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:13px; color:var(--muted); }
+  .toggle label { display:flex; align-items:center; gap:6px; color:var(--text); }
+  input[type=checkbox] { width:18px; height:18px; accent-color:var(--red); }
+  .log { font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <span>WOLF TALK // __LABEL__ (:__PORT__)</span>
+    <span id="status" class="badge">LIVE</span>
+  </div>
+  <div class="toggle">
+    <label><input type="checkbox" id="autoSend"> Auto-send after pause (1.4s)</label>
+    <label><input type="checkbox" id="autoEnter" checked> + Enter</label>
+  </div>
+  <textarea id="box" placeholder="Tap mic on your phone keyboard and speak..." autocapitalize="none" autocorrect="on" spellcheck="true"></textarea>
+  <div class="row">
+    <button class="send" id="btnSend">TYPE</button>
+    <button class="primary" id="btnEnter">TYPE + ENTER</button>
+  </div>
+  <div class="row4">
+    <button data-key="enter">ENTER</button>
+    <button data-key="backspace">BKSP</button>
+    <button data-key="ctrl_c">CTRL+C</button>
+    <button id="btnClear">CLEAR</button>
+  </div>
+  <div id="log" class="log">Ready on __LABEL__:__PORT__.</div>
+</div>
+<script>
+const box = document.getElementById("box");
+const statusEl = document.getElementById("status");
+const logEl = document.getElementById("log");
+const autoSend = document.getElementById("autoSend");
+const autoEnter = document.getElementById("autoEnter");
+let timer = null;
+
+autoSend.checked = localStorage.getItem("wolf_auto_send") === "1";
+autoEnter.checked = localStorage.getItem("wolf_auto_enter") !== "0";
+autoSend.onchange = () => localStorage.setItem("wolf_auto_send", autoSend.checked ? "1" : "0");
+autoEnter.onchange = () => localStorage.setItem("wolf_auto_enter", autoEnter.checked ? "1" : "0");
+
+async function sendText(enter) {
+  const text = box.value.trim();
+  if (!text) return;
+  clearTimeout(timer);
+  box.value = "";
+  logEl.textContent = "Sending: " + text;
+  try {
+    const r = await fetch("/type", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, enter })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    statusEl.textContent = "LIVE";
+    statusEl.className = "badge";
+    logEl.textContent = "Typed" + (enter ? " + Enter" : "") + ": " + text;
+  } catch (e) {
+    box.value = text;
+    statusEl.textContent = "OFFLINE";
+    statusEl.className = "badge err";
+    logEl.textContent = "Error: " + e.message;
+  }
+  box.focus();
+}
+
+async function sendKey(key) {
+  try {
+    await fetch("/key", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key })
+    });
+    logEl.textContent = "Key: " + key;
+  } catch (e) {
+    logEl.textContent = "Error: " + e.message;
+  }
+  box.focus();
+}
+
+document.getElementById("btnSend").onclick = () => sendText(false);
+document.getElementById("btnEnter").onclick = () => sendText(true);
+document.getElementById("btnClear").onclick = () => { box.value = ""; box.focus(); };
+document.querySelectorAll("[data-key]").forEach(btn => { btn.onclick = () => sendKey(btn.dataset.key); });
+
+box.addEventListener("input", () => {
+  if (!autoSend.checked) return;
+  clearTimeout(timer);
+  if (box.value.trim()) timer = setTimeout(() => sendText(autoEnter.checked), 1400);
+});
+
+box.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendText(true);
+  }
+});
+
+window.onload = () => box.focus();
+</script>
+</body>
+</html>
+"""
+
+HTML_PAGE = HTML_TEMPLATE.replace("__LABEL__", NODE_LABEL).replace("__PORT__", str(PORT))
+
+
+class ReusableServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _allowed(self) -> bool:
+        if ALLOW_ALL:
+            return True
+        ip = (self.client_address[0] or "").replace("::ffff:", "")
+        return ip in ALLOWED_IPS
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if not self._allowed():
+            self._send(403, b'{"error":"forbidden"}')
+            return
+        if self.path == "/health":
+            self._send(200, json.dumps({"ok": True, "node": NODE_LABEL, "port": PORT}).encode())
+            return
+        self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+
+    def do_POST(self) -> None:
+        if not self._allowed():
+            self._send(403, b'{"error":"forbidden"}')
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(min(length, 65536))
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            self._send(400, b'{"error":"invalid json"}')
+            return
+        try:
+            if self.path == "/type":
+                text = str(data.get("text") or "")
+                enter = bool(data.get("enter", False))
+                via = type_text(text, press_enter=enter) if text else "noop"
+                self._send(200, json.dumps({"ok": True, "via": via}).encode())
+                return
+            if self.path == "/key":
+                send_special(str(data.get("key") or ""))
+                self._send(200, b'{"ok":true}')
+                return
+            self._send(404, b'{"error":"not found"}')
+        except Exception as exc:
+            self._send(500, json.dumps({"error": str(exc)}).encode())
+
+
+if __name__ == "__main__":
+    print(f"[wolf-talk] listening on http://{HOST}:{PORT} ({NODE_LABEL})", flush=True)
+    ReusableServer((HOST, PORT), Handler).serve_forever()
